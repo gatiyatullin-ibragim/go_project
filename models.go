@@ -15,19 +15,24 @@ var (
 	ErrInvalidTransition = errors.New("invalid state transition")
 	ErrTaskNotFound      = errors.New("task not found")
 	ErrTaskExists        = errors.New("task already exists")
+	ErrQueueFull         = errors.New("task queue is full")
+	ErrProcessorStopped  = errors.New("processor has stopped")
+	ErrInvalidWorkerPool = errors.New("worker pool requires at least two workers and a positive queue capacity")
 )
 
 type TaskState string
 
 const (
 	StatePending    TaskState = "PENDING"
+	StateQueued     TaskState = "QUEUED"
 	StateProcessing TaskState = "PROCESSING"
 	StateCompleted  TaskState = "COMPLETED"
 	StateFailed     TaskState = "FAILED"
 )
 
 var allowedTransitions = map[TaskState][]TaskState{
-	StatePending:    {StateProcessing, StateFailed},
+	StatePending:    {StateQueued, StateProcessing, StateFailed},
+	StateQueued:     {StateProcessing, StateFailed},
 	StateProcessing: {StateCompleted, StateFailed},
 	StateCompleted:  nil,
 	StateFailed:     nil,

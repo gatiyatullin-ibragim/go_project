@@ -1,6 +1,9 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
 type TaskRepository interface {
 	Create(task *Task) error
@@ -9,6 +12,7 @@ type TaskRepository interface {
 }
 
 type MemoryTaskRepository struct {
+	mu    sync.RWMutex
 	tasks map[string]*Task
 }
 
@@ -25,6 +29,8 @@ func (r *MemoryTaskRepository) Create(task *Task) error {
 	if task.ID == "" {
 		return ErrEmptyTaskID
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if _, exists := r.tasks[task.ID]; exists {
 		return fmt.Errorf("task %q: %w", task.ID, ErrTaskExists)
 	}
@@ -36,6 +42,8 @@ func (r *MemoryTaskRepository) Save(task *Task) error {
 	if task == nil {
 		return ErrNilTask
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if _, exists := r.tasks[task.ID]; !exists {
 		return fmt.Errorf("task %q: %w", task.ID, ErrTaskNotFound)
 	}
@@ -44,6 +52,8 @@ func (r *MemoryTaskRepository) Save(task *Task) error {
 }
 
 func (r *MemoryTaskRepository) GetByID(id string) (*Task, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	task, exists := r.tasks[id]
 	if !exists {
 		return nil, fmt.Errorf("task %q: %w", id, ErrTaskNotFound)

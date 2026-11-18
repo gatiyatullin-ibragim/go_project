@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -459,5 +460,74 @@ func TestRepositoryStoresIndependentCopies(t *testing.T) {
 	stored2, _ := repo.GetByID("t2")
 	if stored2.Result.Stats[LevelInfo] != 2 || stored2.Result.Alerts[0].Trigger != "timeout" {
 		t.Errorf("stored result aliased the caller's result: %+v", stored2.Result)
+	}
+}
+
+func TestAsyncProcessingAndShutdown(t *testing.T) {
+	repo, proc := newTestEnv(t)
+	if err := proc.StartWorkers(2, 4); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{"a", "b", "c"} {
+		if _, err := proc.SubmitAsync(id, sampleLogs); err != nil {
+			t.Fatalf("SubmitAsync %s: %v", id, err)
+		}
+	}
+	if err := proc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Stop(); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+
+	for _, id := range []string{"a", "b", "c"} {
+		task, err := repo.GetByID(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.State != StateCompleted || task.Result == nil {
+			t.Errorf("task %s = %+v, want completed result", id, task)
+		}
+	}
+	if _, err := proc.SubmitAsync("after-stop", sampleLogs); !errors.Is(err, ErrProcessorStopped) {
+		t.Errorf("SubmitAsync after Stop = %v, want ErrProcessorStopped", err)
+	}
+	if _, err := repo.GetByID("after-stop"); !errors.Is(err, ErrTaskNotFound) {
+		t.Errorf("task created after Stop: %v", err)
+	}
+}
+
+func TestAsyncDuplicateSubmission(t *testing.T) {
+	_, proc := newTestEnv(t)
+	if err := proc.StartWorkers(2, 1); err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Stop()
+
+	if _, err := proc.Submit("queued", sampleLogs); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Enqueue("queued"); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if err := proc.Enqueue("queued"); !errors.Is(err, ErrInvalidTransition) {
+		t.Errorf("duplicate Enqueue = %v, want ErrInvalidTransition", err)
+	}
+}
+
+func TestEnqueueRejectsFullQueue(t *testing.T) {
+	_, proc := newTestEnv(t)
+	proc.queue = make(chan string, 1)
+	proc.started = true
+	proc.accepting = true
+	proc.taskLocks = make(map[string]*sync.Mutex)
+	proc.queue <- "already-queued"
+
+	if _, err := proc.Submit("full", sampleLogs); err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Enqueue("full"); !errors.Is(err, ErrQueueFull) {
+		t.Errorf("Enqueue on full queue = %v, want ErrQueueFull", err)
 	}
 }
