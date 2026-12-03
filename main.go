@@ -1,72 +1,50 @@
 package main
 
 import (
-	"errors"
+	"context"
+	"flag"
 	"fmt"
+	"log"
+	"net"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	repo := NewMemoryTaskRepository()
-	proc, err := NewProcessor(repo)
+func run(args []string) error {
+	cfg := DefaultConfig()
+	fs := flag.NewFlagSet("logstream", flag.ContinueOnError)
+	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address")
+	fs.IntVar(&cfg.Pool.Workers, "workers", cfg.Pool.Workers, "number of workers (at least 2)")
+	fs.IntVar(&cfg.Pool.QueueCapacity, "queue", cfg.Pool.QueueCapacity, "task queue capacity")
+	fs.DurationVar(&cfg.Pool.TaskTimeout, "task-timeout", cfg.Pool.TaskTimeout, "maximum processing time per task (0 = none)")
+	fs.DurationVar(&cfg.Pool.LineCost, "line-cost", cfg.Pool.LineCost, "simulated processing time per log line")
+	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "maximum time to wait for a graceful shutdown")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	logger := log.New(os.Stderr, "logstream: ", log.LstdFlags)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	app, err := NewApp(cfg, logger)
 	if err != nil {
 		return err
 	}
-
-	if _, err := proc.Submit("batch-1", []string{
-		"[INFO] 2026-10-15 Service started",
-		"[ERROR] 2026-10-15 DB connection timeout",
-		"[WARN] 2026-10-15 Disk usage high",
-		"[ERROR] 2026-10-15 Request failed after retry",
-		"[INFO] 2026-10-16 Worker panic recovered",
-	}); err != nil {
-		return err
-	}
-	task, err := proc.ProcessByID("batch-1")
+	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
+		// The pool is already running: stop it before returning.
+		_ = app.proc.Stop()
 		return err
 	}
-	printTask(task)
-
-	if _, err := proc.Submit("batch-2", []string{"[INFO] 2026-10-15 ok", "garbage line"}); err != nil {
-		return err
-	}
-	task, err = proc.ProcessByID("batch-2")
-	fmt.Printf("\nbatch-2 error: %v\n", err)
-	fmt.Printf("  is ErrInvalidLogLine: %t\n", errors.Is(err, ErrInvalidLogLine))
-	printTask(task)
-
-	_, err = proc.ProcessByID("batch-1")
-	fmt.Printf("\nre-processing batch-1: %v\n", err)
-	fmt.Printf("  is ErrInvalidTransition: %t\n", errors.Is(err, ErrInvalidTransition))
-
-	_, err = repo.GetByID("does-not-exist")
-	fmt.Printf("\nlookup of missing task: %v\n", err)
-	fmt.Printf("  is ErrTaskNotFound: %t\n", errors.Is(err, ErrTaskNotFound))
-
-	return nil
-}
-
-func printTask(t *Task) {
-	fmt.Printf("task %s [%s]\n", t.ID, t.State)
-	if t.FailureReason != "" {
-		fmt.Printf("  failure: %s\n", t.FailureReason)
-	}
-	if t.Result == nil {
-		return
-	}
-	fmt.Printf("  lines: %d\n", t.Result.TotalLines)
-	for _, level := range AllLevels {
-		fmt.Printf("  %-5s %d\n", level, t.Result.Stats[level])
-	}
-	for _, a := range t.Result.Alerts {
-		fmt.Printf("  ALERT line %d [%s] trigger=%q: %s\n", a.LineNumber, a.Level, a.Trigger, a.Message)
-	}
+	return app.Serve(ctx, ln)
 }

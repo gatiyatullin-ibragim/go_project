@@ -1,12 +1,27 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 var DefaultTriggerWords = []string{"timeout", "failed", "panic"}
+
+// PoolConfig configures the worker pool started by Start.
+type PoolConfig struct {
+	Workers       int
+	QueueCapacity int
+	// TaskTimeout bounds the processing time of a single task taken from the
+	// queue. Zero means no per-task timeout.
+	TaskTimeout time.Duration
+	// LineCost simulates expensive per-line analysis. The wait observes the
+	// task context, so a slow task can be canceled or time out.
+	LineCost time.Duration
+}
 
 type Processor struct {
 	repo     TaskRepository
@@ -20,6 +35,20 @@ type Processor struct {
 	started     bool
 	shutdown    bool
 	workerGroup sync.WaitGroup
+	workersDone chan struct{}
+
+	// baseCtx is the parent context of every background task. It is not
+	// derived from any HTTP request; it is canceled only when a shutdown
+	// deadline expires, which aborts in-flight and still-queued work.
+	baseCtx    context.Context
+	cancelBase context.CancelFunc
+
+	taskTimeout time.Duration
+	lineCost    time.Duration
+
+	// beforeAnalyze is a test hook called while a task is PROCESSING.
+	// A non-nil error aborts the task. It must be set before Start.
+	beforeAnalyze func(ctx context.Context, id string) error
 }
 
 func NewProcessor(repo TaskRepository, triggerWords ...string) (*Processor, error) {
@@ -41,7 +70,12 @@ func NewProcessor(repo TaskRepository, triggerWords ...string) (*Processor, erro
 
 // StartWorkers starts a fixed worker pool and a bounded task queue.
 func (p *Processor) StartWorkers(workerCount, queueCapacity int) error {
-	if workerCount < 2 || queueCapacity < 1 {
+	return p.Start(PoolConfig{Workers: workerCount, QueueCapacity: queueCapacity})
+}
+
+// Start starts the worker pool described by cfg.
+func (p *Processor) Start(cfg PoolConfig) error {
+	if cfg.Workers < 2 || cfg.QueueCapacity < 1 || cfg.TaskTimeout < 0 || cfg.LineCost < 0 {
 		return ErrInvalidWorkerPool
 	}
 
@@ -50,22 +84,42 @@ func (p *Processor) StartWorkers(workerCount, queueCapacity int) error {
 	if p.started {
 		return fmt.Errorf("worker pool already started")
 	}
-	p.queue = make(chan string, queueCapacity)
-	p.workers = workerCount
+	p.queue = make(chan string, cfg.QueueCapacity)
+	p.workers = cfg.Workers
+	p.taskTimeout = cfg.TaskTimeout
+	p.lineCost = cfg.LineCost
+	p.baseCtx, p.cancelBase = context.WithCancel(context.Background())
+	p.workersDone = make(chan struct{})
 	p.accepting = true
 	p.started = true
-	p.workerGroup.Add(workerCount)
-	for i := 0; i < workerCount; i++ {
+	p.workerGroup.Add(cfg.Workers)
+	for i := 0; i < cfg.Workers; i++ {
 		go p.worker()
 	}
+	go func() {
+		p.workerGroup.Wait()
+		close(p.workersDone)
+	}()
 	return nil
 }
 
 func (p *Processor) worker() {
 	defer p.workerGroup.Done()
 	for id := range p.queue {
-		_, _ = p.ProcessByID(id)
+		p.processQueued(id)
 	}
+}
+
+// processQueued runs one queued task under its own context: a child of the
+// pool's base context, with the configured timeout if there is one.
+func (p *Processor) processQueued(id string) {
+	ctx, cancel := p.baseCtx, context.CancelFunc(func() {})
+	if p.taskTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, p.taskTimeout)
+	}
+	defer cancel()
+	// Errors are already recorded in the task's state and FailureReason.
+	_, _ = p.ProcessByIDContext(ctx, id)
 }
 
 // Enqueue accepts an existing pending task without waiting for processing.
@@ -77,13 +131,18 @@ func (p *Processor) Enqueue(id string) error {
 		return ErrProcessorStopped
 	}
 
+	// TryLock: if the task lock is held, the task is being processed right
+	// now, so it is not pending. Never block here while holding p.mu.
+	lock := p.taskLock(id)
+	if !lock.TryLock() {
+		return fmt.Errorf("task %q: %w", id, ErrInvalidTransition)
+	}
+	defer lock.Unlock()
+
 	task, err := p.repo.GetByID(id)
 	if err != nil {
 		return err
 	}
-	lock := p.taskLock(id)
-	lock.Lock()
-	defer lock.Unlock()
 	if task.State != StatePending {
 		return fmt.Errorf("task %q: %w", id, ErrInvalidTransition)
 	}
@@ -99,7 +158,9 @@ func (p *Processor) Enqueue(id string) error {
 	return nil
 }
 
-// SubmitAsync creates a task and queues it for worker processing.
+// SubmitAsync creates a task and queues it for worker processing. It never
+// waits for processing. When the queue is full it returns ErrQueueFull and
+// stores nothing, so a rejected submission leaves no orphaned task behind.
 func (p *Processor) SubmitAsync(id string, logs []string) (*Task, error) {
 	task, err := NewTask(id, logs)
 	if err != nil {
@@ -110,38 +171,65 @@ func (p *Processor) SubmitAsync(id string, logs []string) (*Task, error) {
 	if !p.started || !p.accepting {
 		return nil, ErrProcessorStopped
 	}
-	if err := p.repo.Create(task); err != nil {
-		return nil, err
-	}
+	// Only senders hold p.mu, so the queue cannot fill up between this check
+	// and the send below: the send never blocks.
 	if len(p.queue) == cap(p.queue) {
-		return task, fmt.Errorf("task %q: %w", id, ErrQueueFull)
+		return nil, fmt.Errorf("task %q: %w", id, ErrQueueFull)
 	}
 	task.State = StateQueued
-	if err := p.repo.Save(task); err != nil {
-		return nil, fmt.Errorf("queue task: %w", err)
+	if err := p.repo.Create(task); err != nil {
+		return nil, err
 	}
 	p.queue <- id
 	return task, nil
 }
 
-// Stop stops accepting tasks, drains accepted work, and waits for workers.
+// Stop stops accepting tasks, drains accepted work, and waits for workers
+// without a deadline.
 func (p *Processor) Stop() error {
+	return p.Shutdown(context.Background())
+}
+
+// Shutdown stops accepting new tasks and waits until the workers have
+// processed every accepted task. If ctx ends first, the pool's base context
+// is canceled: the running tasks and the ones still queued are marked FAILED
+// (never COMPLETED), the workers exit, and the context's error is returned.
+// Calling Shutdown more than once is safe.
+func (p *Processor) Shutdown(ctx context.Context) error {
+	done := p.beginShutdown()
+	if done == nil {
+		return nil
+	}
+
+	select {
+	case <-done:
+		p.cancelBase()
+		return nil
+	case <-ctx.Done():
+		p.cancelBase()
+		// Workers observe the canceled context and finish quickly: each
+		// remaining task is failed instead of being processed.
+		<-done
+		return fmt.Errorf("worker pool shutdown: %w", ctx.Err())
+	}
+}
+
+// beginShutdown stops accepting tasks and closes the queue without waiting.
+// It returns a channel closed once every worker has exited, or nil if the
+// pool was never started.
+func (p *Processor) beginShutdown() <-chan struct{} {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if !p.started {
-		p.mu.Unlock()
 		return nil
 	}
-	if p.shutdown {
-		p.mu.Unlock()
-		p.workerGroup.Wait()
-		return nil
+	if !p.shutdown {
+		p.accepting = false
+		p.shutdown = true
+		// Safe: senders check accepting under p.mu before sending.
+		close(p.queue)
 	}
-	p.accepting = false
-	p.shutdown = true
-	close(p.queue)
-	p.mu.Unlock()
-	p.workerGroup.Wait()
-	return nil
+	return p.workersDone
 }
 
 func (p *Processor) taskLock(id string) *sync.Mutex {
@@ -165,17 +253,28 @@ func (p *Processor) Submit(id string, logs []string) (*Task, error) {
 }
 
 func (p *Processor) ProcessByID(id string) (*Task, error) {
+	return p.ProcessByIDContext(context.Background(), id)
+}
+
+func (p *Processor) ProcessByIDContext(ctx context.Context, id string) (*Task, error) {
 	task, err := p.repo.GetByID(id)
 	if err != nil {
 		return nil, err
 	}
-	if err := p.Process(task); err != nil {
+	if err := p.ProcessContext(ctx, task); err != nil {
 		return task, err
 	}
 	return task, nil
 }
 
 func (p *Processor) Process(task *Task) error {
+	return p.ProcessContext(context.Background(), task)
+}
+
+// ProcessContext processes a task. If ctx is canceled or its deadline passes
+// before the analysis finishes, the task is marked FAILED with the reason and
+// no result is stored.
+func (p *Processor) ProcessContext(ctx context.Context, task *Task) error {
 	if task == nil {
 		return ErrNilTask
 	}
@@ -195,6 +294,12 @@ func (p *Processor) Process(task *Task) error {
 	}
 	work := current.Clone()
 
+	// A task still waiting in the queue when shutdown aborts the pool goes
+	// straight to FAILED (QUEUED -> FAILED).
+	if err := ctx.Err(); err != nil && work.State.CanTransitionTo(StateFailed) {
+		return p.reject(task, work, abortCause(err))
+	}
+
 	if err := work.TransitionTo(StateProcessing); err != nil {
 		return err
 	}
@@ -208,7 +313,11 @@ func (p *Processor) Process(task *Task) error {
 		return fmt.Errorf("persist processing state: %w", err)
 	}
 
-	work.Result = p.analyze(entries)
+	result, err := p.analyze(ctx, work.ID, entries)
+	if err != nil {
+		return p.reject(task, work, err)
+	}
+	work.Result = result
 	if err := work.TransitionTo(StateCompleted); err != nil {
 		return err
 	}
@@ -220,10 +329,18 @@ func (p *Processor) Process(task *Task) error {
 	return nil
 }
 
+func abortCause(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("processing timed out: %w", err)
+	}
+	return fmt.Errorf("processing canceled: %w", err)
+}
+
 func (p *Processor) reject(task, work *Task, cause error) error {
 	if err := work.TransitionTo(StateFailed); err != nil {
 		return err
 	}
+	work.Result = nil
 	work.FailureReason = cause.Error()
 	if err := p.repo.Save(work); err != nil {
 		return fmt.Errorf("persist failed state: %w", err)
@@ -232,7 +349,15 @@ func (p *Processor) reject(task, work *Task, cause error) error {
 	return fmt.Errorf("task %q rejected: %w", task.ID, cause)
 }
 
-func (p *Processor) analyze(entries []LogEntry) *Result {
+// analyze counts levels and trigger-word alerts. It checks ctx before each
+// line, so a canceled or timed-out task stops early and returns an error.
+func (p *Processor) analyze(ctx context.Context, id string, entries []LogEntry) (*Result, error) {
+	if p.beforeAnalyze != nil {
+		if err := p.beforeAnalyze(ctx, id); err != nil {
+			return nil, abortCause(err)
+		}
+	}
+
 	res := &Result{
 		TotalLines: len(entries),
 		Stats:      make(map[LogLevel]int, len(AllLevels)),
@@ -242,6 +367,9 @@ func (p *Processor) analyze(entries []LogEntry) *Result {
 	}
 
 	for i, e := range entries {
+		if err := p.lineWork(ctx); err != nil {
+			return nil, abortCause(err)
+		}
 		res.Stats[e.Level]++
 
 		lowered := strings.ToLower(e.Message)
@@ -256,5 +384,21 @@ func (p *Processor) analyze(entries []LogEntry) *Result {
 			}
 		}
 	}
-	return res
+	return res, nil
+}
+
+// lineWork simulates the cost of analysing one line and stops waiting as
+// soon as ctx is done.
+func (p *Processor) lineWork(ctx context.Context) error {
+	if p.lineCost <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(p.lineCost)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
