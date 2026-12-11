@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -28,6 +29,9 @@ func run(args []string) error {
 	fs.DurationVar(&cfg.Pool.LineCost, "line-cost", cfg.Pool.LineCost, "simulated processing time per log line")
 	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "maximum time to wait for a graceful shutdown")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil // -h / -help: usage is already printed
+		}
 		return err
 	}
 
